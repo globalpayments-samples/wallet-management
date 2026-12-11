@@ -2,9 +2,14 @@ package com.globalpayments.example;
 
 import com.global.api.ServicesContainer;
 import com.global.api.entities.Address;
+import com.global.api.entities.StoredCredential;
 import com.global.api.entities.Transaction;
 import com.global.api.entities.enums.Channel;
 import com.global.api.entities.enums.Environment;
+import com.global.api.entities.enums.PaymentMethodUsageMode;
+import com.global.api.entities.enums.StoredCredentialInitiator;
+import com.global.api.entities.enums.StoredCredentialSequence;
+import com.global.api.entities.enums.StoredCredentialType;
 import com.global.api.entities.exceptions.ApiException;
 import com.global.api.entities.exceptions.ConfigurationException;
 import com.global.api.paymentMethods.CreditCardData;
@@ -253,16 +258,38 @@ public class PaymentUtils {
             address.setPostalCode(sanitizePostalCode(customerData.billingZip));
             address.setCountry(customerData.country.trim());
 
-            Transaction response = card.charge(new BigDecimal("0.01"))
+            // First cardholder initiated use of a card saved on file
+            StoredCredential storedCredential = new StoredCredential()
+                    .setType(StoredCredentialType.Unscheduled)
+                    .setInitiator(StoredCredentialInitiator.CardHolder)
+                    .setSequence(StoredCredentialSequence.First);
+
+            // Verify the card and ask for a multi-use token, nothing is charged
+            Transaction response = card.verify()
                     .withCurrency("USD")
                     .withRequestMultiUseToken(true)
+                    .withStoredCredential(storedCredential)
                     .withAddress(address)
                     .execute();
 
             if ("SUCCESS".equals(response.getResponseCode()) &&
-                "CAPTURED".equals(response.getResponseMessage())) {
+                "VERIFIED".equals(response.getResponseMessage())) {
+                // The Java SDK leaves storage_mode off a Verify on a token, so GP API returns no
+                // multi-use token. Switch the verified token to multi-use instead.
+                String finalToken = response.getToken();
+                if (finalToken == null || finalToken.isEmpty()) {
+                    try {
+                        card.setExpMonth(Integer.parseInt(cardDetails.expiryMonth));
+                        int expYear = Integer.parseInt(cardDetails.expiryYear);
+                        card.setExpYear(expYear < 100 ? 2000 + expYear : expYear);
+                    } catch (NumberFormatException ignored) {
+                        // leave the expiry GP API already has
+                    }
+                    makeTokenMultiUse(card);
+                    finalToken = paymentToken;
+                }
+
                 String brand = determineCardBrandFromType(cardDetails.cardType);
-                String finalToken = response.getToken() != null ? response.getToken() : paymentToken;
 
                 return new MultiUseTokenResult(
                     finalToken,
@@ -278,6 +305,19 @@ public class PaymentUtils {
         } catch (Exception e) {
             System.err.println("Multi-use token creation error: " + e.getMessage());
             throw e;
+        }
+    }
+
+    /**
+     * Switch a verified token to multi-use. GP API keeps the same token id and answers
+     * with usage_mode MULTIPLE.
+     */
+    private static void makeTokenMultiUse(CreditCardData card) throws Exception {
+        Transaction update = card.updateToken()
+                .withPaymentMethodUsageMode(PaymentMethodUsageMode.MULTIPLE)
+                .execute();
+        if (update.getTokenUsageMode() != PaymentMethodUsageMode.MULTIPLE) {
+            throw new Exception("Could not make the card token multi-use");
         }
     }
 
